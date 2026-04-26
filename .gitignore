@@ -1,0 +1,17 @@
+# Environment
+.venv/
+.env
+*.pyc
+__pycache__/
+
+# Data & logs
+data/memory/
+data/logs/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+*.swp
