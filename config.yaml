@@ -6,7 +6,7 @@ assistant:
     supported: [en]
 
 llm:
-  primary: claude
+  primary: ollama
   local: qwen3:14b
   claude_model: claude-opus-4-6
   max_tokens: 2048
@@ -24,9 +24,10 @@ voice:
     sensitivity: 0.5
 
 memory:
-  short_term_limit: 20      # posledních N zpráv
-  long_term_engine: chroma  # vector DB later
+  short_term_limit: 20
   persist_path: data/memory/
+  resume_last_session: false  # true = Daemon si pamatuje předchozí konverzaci
+  long_term_engine: json      # json now, chroma later
 
 logging:
   level: INFO

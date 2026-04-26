@@ -8,10 +8,53 @@ from enum import Enum
 from typing import Optional
 
 import anthropic
-from anthropic.types import MessageParam, TextBlock
+from anthropic.types import MessageParam, TextBlock, ToolParam
+from typing import Any
+
 import ollama
 from dotenv import load_dotenv
 import os
+
+from core.memory import DaemonMemory
+
+def make_tool(name: str, description: str, properties: dict[str, Any], required: list[str]) -> ToolParam:
+    return ToolParam(
+        name=name,
+        description=description,
+        input_schema={
+            "type": "object",
+            "properties": properties,
+            "required": required,
+        }
+    )
+
+MEMORY_TOOLS: list[ToolParam] = [
+    make_tool(
+        name="remember",
+        description="Store a fact in long-term memory. Use when user shares something important — name, preferences, personal facts.",
+        properties={
+            "key": {"type": "string", "description": "Short identifier, e.g. 'user_name', 'user_os'"},
+            "value": {"type": "string", "description": "The value to store"},
+        },
+        required=["key", "value"]
+    ),
+    make_tool(
+        name="recall",
+        description="Retrieve a specific fact from long-term memory by key.",
+        properties={
+            "key": {"type": "string", "description": "The key to look up"},
+        },
+        required=["key"]
+    ),
+    make_tool(
+        name="forget",
+        description="Remove a fact from long-term memory.",
+        properties={
+            "key": {"type": "string", "description": "The key to remove"},
+        },
+        required=["key"]
+    ),
+]
 
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -53,6 +96,21 @@ Keep responses concise and actionable unless detail is specifically requested.""
 
         logger.info(f"Brain initialized | Claude: {self.claude_model} | "
                     f"Ollama: {self.ollama_model} ({'available' if self.ollama_available else 'unavailable'})")
+        
+        # Memory
+        self.memory = DaemonMemory(config)
+        
+        # Optionally resume last session
+        if config.get("memory", {}).get("resume_last_session", False):
+            self.history = self.memory.load_last_session()
+
+    @property
+    def _system_prompt(self) -> str:
+        """Dynamic system prompt — injects persistent facts."""
+        base = self.SYSTEM_PROMPT
+        facts = self.memory.get_facts_as_context()
+        return f"{base}\n\n{facts}" if facts else base
+    
 
     def _check_ollama(self) -> bool:
         """Check if Ollama is running and model is available."""
@@ -71,7 +129,7 @@ Keep responses concise and actionable unless detail is specifically requested.""
         if len(self.history) > self.max_history:
             self.history = self.history[-self.max_history:]
 
-    def think(self, user_input: str, backend: Optional[Backend] = None) -> str:
+    def think(self, user_input: str, backend: Backend | None = None) -> str:
         """
         Process user input and return Daemon's response.
         Auto-selects backend if not specified.
@@ -92,6 +150,7 @@ Keep responses concise and actionable unless detail is specifically requested.""
                 response = self._think_claude()
             else:
                 response = self._think_ollama()
+
         except Exception as e:
             logger.error(f"Backend {backend.value} failed: {e}")
             # Fallback
@@ -108,25 +167,78 @@ Keep responses concise and actionable unless detail is specifically requested.""
         return response
 
     def _think_claude(self) -> str:
-        """Send conversation to Claude API."""
+        """Send conversation to Claude API with tool support."""
+        from anthropic.types import MessageParam, TextBlock, ToolUseBlock
+
         messages: list[MessageParam] = [
             MessageParam(role=msg["role"], content=msg["content"])
             for msg in self.history
         ]
+
         response = self.claude.messages.create(
             model=self.claude_model,
             max_tokens=self.config.get("llm", {}).get("max_tokens", 2048),
-            system=self.SYSTEM_PROMPT,
+            system=self._system_prompt,
             messages=messages,
+            tools=MEMORY_TOOLS,
         )
-        block = response.content[0]
-        if isinstance(block, TextBlock):
-            return block.text
+
+        # Handle tool use
+        if response.stop_reason == "tool_use":
+            tool_results = []
+            text_parts = []
+
+            for block in response.content:
+                if isinstance(block, ToolUseBlock):
+                    result = self._handle_tool(block.name, block.input)
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": block.id,
+                        "content": result,
+                    })
+                elif isinstance(block, TextBlock):
+                    text_parts.append(block.text)
+
+            # Send tool results back to Claude for final response
+            messages.append(MessageParam(role="assistant", content=response.content))
+            messages.append(MessageParam(role="user", content=tool_results))
+
+            follow_up = self.claude.messages.create(
+                model=self.claude_model,
+                max_tokens=self.config.get("llm", {}).get("max_tokens", 2048),
+                system=self._system_prompt,
+                messages=messages,
+                tools=MEMORY_TOOLS,
+            )
+
+            for block in follow_up.content:
+                if isinstance(block, TextBlock):
+                    return block.text
+
+        # Normal response
+        for block in response.content:
+            if isinstance(block, TextBlock):
+                return block.text
+
         return ""
+
+    def _handle_tool(self, name: str, inputs: dict) -> str:
+        """Execute a memory tool call."""
+        if name == "remember":
+            self.memory.remember(inputs["key"], inputs["value"])
+            return f"Stored: {inputs['key']} = {inputs['value']}"
+        elif name == "recall":
+            value = self.memory.recall(inputs["key"])
+            return value if value else f"No memory found for key '{inputs['key']}'"
+        elif name == "forget":
+            success = self.memory.forget(inputs["key"])
+            return f"Forgotten: {inputs['key']}" if success else f"Key '{inputs['key']}' not found"
+        return "Unknown tool"
 
     def _think_ollama(self) -> str:
         """Send conversation to local Ollama model."""
-        messages = [{"role": "system", "content": self.SYSTEM_PROMPT}] + self.history
+        # Inject facts into system prompt so Ollama knows them
+        messages = [{"role": "system", "content": self._system_prompt}] + self.history
         response = ollama.chat(
             model=self.ollama_model,
             messages=messages,

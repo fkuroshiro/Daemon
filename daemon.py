@@ -33,6 +33,7 @@ def main():
             if not user_input:
                 continue
             if user_input.lower() in ("quit", "exit", "bye"):
+                brain.memory.save_session(brain.history)  # ← save on exit
                 logger.info("Daemon shutting down.")
                 break
 
@@ -40,6 +41,7 @@ def main():
             print(f"\nDaemon: {response}")
 
         except KeyboardInterrupt:
+            brain.memory.save_session(brain.history)  # ← save on Ctrl+C too
             logger.info("Daemon shutting down.")
             break
 
